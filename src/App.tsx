@@ -41,7 +41,13 @@ import {
   type RightDrawerView,
   type UserProfile,
 } from './types';
-import { decryptPayload, encryptPayload } from './lib/crypto';
+import {
+  computeSafetyNumber,
+  decryptPayload,
+  encryptPayload,
+  generateRandomKeyMaterial,
+} from './lib/crypto';
+import { buildLocalFallbackState } from './lib/localFallback';
 import {
   cacheAlertRules,
   cacheMessages,
@@ -173,6 +179,7 @@ export default function App() {
 
   // Connectivity & Offline Vault
   const [wsConnected, setWsConnected] = useState(false);
+  const [staticMode, setStaticMode] = useState(false);
   const [offlineMode, setOfflineMode] = useState(false);
   const [vaultStats, setVaultStats] = useState({
     cachedRooms: 0,
@@ -180,10 +187,39 @@ export default function App() {
     pendingOutbox: 0,
   });
 
-  // Live 1s clock for ephemeral message countdowns
+  // Live 1s clock for ephemeral message countdowns (and client-side reaper in static mode)
   const [nowTick, setNowTick] = useState(() => Date.now());
   useEffect(() => {
-    const t = window.setInterval(() => setNowTick(Date.now()), 1000);
+    const t = window.setInterval(() => {
+      const now = Date.now();
+      setNowTick(now);
+      if (staticModeRef.current) {
+        setMessagesByChat((prev) => {
+          let changed = false;
+          const next: Record<string, EncryptedMessage[]> = {};
+          for (const [cid, list] of Object.entries(prev)) {
+            let listChanged = false;
+            const mapped = list.map((m) => {
+              if (!m.shredded && m.expiresAt && m.expiresAt <= now) {
+                changed = true;
+                listChanged = true;
+                return {
+                  ...m,
+                  shredded: true,
+                  shredReason: 'timer' as const,
+                  decrypted: undefined,
+                  envelope: { ...m.envelope, ciphertext: '', iv: '' },
+                };
+              }
+              return m;
+            });
+            next[cid] = listChanged ? mapped : list;
+          }
+          if (changed) playShredTick();
+          return changed ? next : prev;
+        });
+      }
+    }, 1000);
     return () => window.clearInterval(t);
   }, []);
 
@@ -203,6 +239,7 @@ export default function App() {
   const activeChatIdRef = useRef<string>(activeChatId);
   const currentUserIdRef = useRef<string>(currentUserId);
   const activeCallRef = useRef<ActiveCallState | null>(null);
+  const staticModeRef = useRef<boolean>(staticMode);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
 
   roomsRef.current = rooms;
@@ -211,6 +248,7 @@ export default function App() {
   activeChatIdRef.current = activeChatId;
   currentUserIdRef.current = currentUserId;
   activeCallRef.current = activeCall;
+  staticModeRef.current = staticMode;
 
   const refreshVaultStats = useCallback(async () => {
     const stats = await getVaultStats();
@@ -277,16 +315,6 @@ export default function App() {
     };
   }, [decryptMessageForRoom, refreshVaultStats]);
 
-  const sendWs = useCallback((payload: unknown): boolean => {
-    const ws = wsRef.current;
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify(payload));
-      return true;
-    }
-    return false;
-  }, []);
-
-  // Push notification banner + Notifications feed entry
   const pushNotification = useCallback((entry: Omit<NotificationEntry, 'id' | 'read'>) => {
     const full: NotificationEntry = {
       ...entry,
@@ -299,6 +327,226 @@ export default function App() {
       setToastAlert((cur) => (cur?.id === full.id ? null : cur));
     }, 5200);
   }, []);
+
+  const sendWs = useCallback(
+    (payload: unknown): boolean => {
+      const ws = wsRef.current;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify(payload));
+        return true;
+      }
+
+      // Static-host (GitHub Pages) browser-local action handler when no backend WS exists
+      if (!staticModeRef.current || !payload || typeof payload !== 'object') {
+        return false;
+      }
+
+      const data = payload as Record<string, unknown>;
+      const type = String(data.type || '');
+
+      if (type === 'chat:update_timer') {
+        const chatId = String(data.chatId || '');
+        const seconds = data.seconds === null ? null : Number(data.seconds);
+        setRooms((prev) => {
+          const next = prev.map((r) =>
+            r.id === chatId ? { ...r, ephemeralTimerSeconds: seconds } : r
+          );
+          cacheRooms(next).catch(() => {});
+          return next;
+        });
+        return true;
+      }
+
+      if (type === 'chat:rotate_key') {
+        const chatId = String(data.chatId || '');
+        const target = roomsRef.current.find((r) => r.id === chatId);
+        if (target) {
+          const nextKey = generateRandomKeyMaterial();
+          const nextVer = target.keyVersion + 1;
+          computeSafetyNumber(nextKey, chatId, nextVer).then((sn) => {
+            setRooms((prev) => {
+              const next = prev.map((r) =>
+                r.id === chatId
+                  ? { ...r, keyVersion: nextVer, keyMaterialBase64: nextKey, safetyNumber: sn }
+                  : r
+              );
+              cacheRooms(next).catch(() => {});
+              return next;
+            });
+          });
+        }
+        return true;
+      }
+
+      if (type === 'message:shred') {
+        const chatId = String(data.chatId || '');
+        const messageId = String(data.messageId || '');
+        const reason = (data.reason as 'timer' | 'listened' | 'manual') || 'manual';
+        playShredTick();
+        setMessagesByChat((prev) => {
+          const list = prev[chatId];
+          if (!list) return prev;
+          const next = list.map((m) =>
+            m.id === messageId
+              ? {
+                  ...m,
+                  shredded: true,
+                  shredReason: reason,
+                  decrypted: undefined,
+                  envelope: { ...m.envelope, ciphertext: '', iv: '' },
+                }
+              : m
+          );
+          cacheMessages(next).catch(() => {});
+          return { ...prev, [chatId]: next };
+        });
+        return true;
+      }
+
+      if (type === 'chat:create_group') {
+        const name = String(data.name || 'Encrypted Group').trim();
+        const description = String(data.description || '');
+        const memberLimit = Math.max(500, Number(data.memberLimit || 1000));
+        const ephemeralSeconds =
+          data.ephemeralTimerSeconds === null || data.ephemeralTimerSeconds === undefined
+            ? null
+            : Number(data.ephemeralTimerSeconds);
+        const rawMembers = Array.isArray(data.members)
+          ? (data.members as Array<{ id: string; name: string; handle: string; avatar?: string }>)
+          : [];
+        const roomId = `group_${Date.now()}`;
+        const keyMat = generateRandomKeyMaterial();
+        computeSafetyNumber(keyMat, roomId, 1).then((sn) => {
+          const newRoom: ChatRoom = {
+            id: roomId,
+            type: 'group',
+            name,
+            avatar: './src/assets/images/avatar_group_security_1795794224060.jpg',
+            description,
+            participantIds: [currentUserIdRef.current],
+            members: rawMembers.map((m, idx) => ({
+              ...m,
+              role: idx === 0 ? 'owner' : 'member',
+              online: idx % 3 === 0,
+              keyVerified: true,
+              joinedAt: Date.now(),
+            })),
+            memberLimit,
+            ephemeralTimerSeconds: ephemeralSeconds,
+            keyVersion: 1,
+            safetyNumber: sn,
+            keyMaterialBase64: keyMat,
+            lastActivityAt: Date.now(),
+          };
+          setRooms((prev) => [newRoom, ...prev]);
+          setActiveChatId(roomId);
+          setActiveTab('chats');
+          setMobileView('chat');
+          cacheRooms([newRoom]).catch(() => {});
+        });
+        return true;
+      }
+
+      if (type === 'group:add_members') {
+        const chatId = String(data.chatId || '');
+        const additions = Array.isArray(data.members)
+          ? (data.members as Array<{ id: string; name: string; handle: string }>)
+          : [];
+        setRooms((prev) =>
+          prev.map((r) => {
+            if (r.id !== chatId) return r;
+            const existing = r.members ?? [];
+            const merged = [
+              ...existing,
+              ...additions.map((a) => ({
+                ...a,
+                role: 'member' as const,
+                online: false,
+                keyVerified: true,
+                joinedAt: Date.now(),
+              })),
+            ].slice(0, r.memberLimit);
+            return { ...r, members: merged };
+          })
+        );
+        return true;
+      }
+
+      if (type === 'group:remove_member') {
+        const chatId = String(data.chatId || '');
+        const memberId = String(data.memberId || '');
+        setRooms((prev) =>
+          prev.map((r) =>
+            r.id === chatId
+              ? { ...r, members: (r.members ?? []).filter((m) => m.id !== memberId) }
+              : r
+          )
+        );
+        return true;
+      }
+
+      if (type === 'presence:set_status') {
+        const uid = String(data.userId || '');
+        const isOnline = Boolean(data.online);
+        const ts = Date.now();
+        setUsers((prev) => {
+          const target = prev[uid];
+          if (!target) return prev;
+          return {
+            ...prev,
+            [uid]: { ...target, online: isOnline, lastSeenAt: isOnline ? target.lastSeenAt : ts },
+          };
+        });
+        const rule = alertRulesRef.current[uid];
+        const contact = usersRef.current[uid];
+        if (contact && rule?.enabled) {
+          if (isOnline) {
+            if (rule.soundEnabled) playOnlineAlertChime();
+            pushNotification({
+              type: 'online',
+              contactId: uid,
+              contactName: contact.name,
+              contactAvatar: contact.avatar,
+              title: `${rule.customLabel || contact.name} is now online`,
+              detail: 'Online presence alert triggered locally.',
+              timestamp: ts,
+            });
+          } else if (!isOnline && rule.notifyOnOffline) {
+            pushNotification({
+              type: 'offline',
+              contactId: uid,
+              contactName: contact.name,
+              contactAvatar: contact.avatar,
+              title: `${contact.name} went offline`,
+              detail: `Last seen updated to ${formatShortTime(ts)}.`,
+              timestamp: ts,
+            });
+          }
+        }
+        return true;
+      }
+
+      if (type === 'device:pair_create') {
+        setPairingCode({
+          code: String(Math.floor(100000 + Math.random() * 900000)),
+          expiresAt: Date.now() + 300_000,
+        });
+        setPairError(null);
+        return true;
+      }
+
+      if (type === 'call:log') {
+        const rec = data.record as CallRecord | undefined;
+        if (rec) {
+          setCalls((prev) => (prev.some((c) => c.id === rec.id) ? prev : [rec, ...prev]));
+        }
+        return true;
+      }
+
+      return true;
+    },
+    [pushNotification]
+  );
 
   // Flush queued IndexedDB offline outbox upon WebSocket connect
   const flushOfflineOutbox = useCallback(async () => {
@@ -340,14 +588,46 @@ export default function App() {
     }
 
     let closedByCleanup = false;
+    let openedOnce = false;
     let reconnectTimer: number | null = null;
+
+    const activateLocalStandalone = async () => {
+      if (closedByCleanup) return;
+      setStaticMode(true);
+      if (Object.keys(usersRef.current).length === 0 || roomsRef.current.length === 0) {
+        const fallback = await buildLocalFallbackState(
+          currentUserIdRef.current,
+          deviceId,
+          deviceLabel
+        );
+        if (closedByCleanup) return;
+        setUsers((prev) => (Object.keys(prev).length === 0 ? fallback.users : prev));
+        setRooms((prev) => (prev.length === 0 ? fallback.rooms : prev));
+        setMessagesByChat((prev) => (Object.keys(prev).length === 0 ? fallback.messages : prev));
+        setAlertRules((prev) => (Object.keys(prev).length === 0 ? fallback.alertRules : prev));
+        setDevices((prev) => (prev.length === 0 ? fallback.devices : prev));
+        setCalls((prev) => (prev.length === 0 ? fallback.calls : prev));
+        await cacheRooms(fallback.rooms);
+        const flat = Object.values(fallback.messages).flat();
+        await cacheMessages(flat);
+        refreshVaultStats();
+      }
+    };
 
     const connect = () => {
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const ws = new WebSocket(`${protocol}//${window.location.host}/ws`);
+      let ws: WebSocket;
+      try {
+        ws = new WebSocket(`${protocol}//${window.location.host}/ws`);
+      } catch {
+        activateLocalStandalone();
+        return;
+      }
       wsRef.current = ws;
 
       ws.onopen = () => {
+        openedOnce = true;
+        setStaticMode(false);
         setWsConnected(true);
         ws.send(
           JSON.stringify({
@@ -766,9 +1046,13 @@ export default function App() {
 
       ws.onclose = () => {
         setWsConnected(false);
-        if (!closedByCleanup) {
-          reconnectTimer = window.setTimeout(connect, 2000);
+        if (closedByCleanup) return;
+        if (!openedOnce) {
+          // No WebSocket backend available (e.g. GitHub Pages static deploy) -> use browser-local encrypted mode
+          activateLocalStandalone();
+          return;
         }
+        reconnectTimer = window.setTimeout(connect, 2000);
       };
     };
 
@@ -904,7 +1188,7 @@ export default function App() {
           deliveredBy: {},
           readBy: {},
         },
-        pendingOffline: offlineMode || !wsConnected,
+        pendingOffline: offlineMode || (!wsConnected && !staticMode),
         decrypted: payload,
       };
 
@@ -922,10 +1206,51 @@ export default function App() {
 
       const { decrypted: _drop, ...wireMsg } = msg;
 
-      if (offlineMode || !wsConnected) {
+      if (offlineMode || (!wsConnected && !staticMode)) {
         await enqueueOfflineMessage(wireMsg);
         await cacheMessages([wireMsg]);
         refreshVaultStats();
+      } else if (staticMode) {
+        await cacheMessages([wireMsg]);
+        refreshVaultStats();
+        const peerId = activeRoom.participantIds.find((id) => id !== currentUserId) ?? 'user_ananya';
+        // Update delivered & seen timestamps cleanly in static standalone mode
+        window.setTimeout(() => {
+          const deliveredTs = Date.now();
+          setMessagesByChat((prev) => ({
+            ...prev,
+            [activeRoom.id]: (prev[activeRoom.id] ?? []).map((m) =>
+              m.id === msg.id
+                ? {
+                    ...m,
+                    receipt: {
+                      ...m.receipt,
+                      deliveredAt: deliveredTs,
+                      deliveredBy: { ...m.receipt.deliveredBy, [peerId]: deliveredTs },
+                    },
+                  }
+                : m
+            ),
+          }));
+        }, 450);
+        window.setTimeout(() => {
+          const readTs = Date.now();
+          setMessagesByChat((prev) => ({
+            ...prev,
+            [activeRoom.id]: (prev[activeRoom.id] ?? []).map((m) =>
+              m.id === msg.id
+                ? {
+                    ...m,
+                    receipt: {
+                      ...m.receipt,
+                      readAt: readTs,
+                      readBy: { ...m.receipt.readBy, [peerId]: readTs },
+                    },
+                  }
+                : m
+            ),
+          }));
+        }, 1600);
       } else {
         const sent = sendWs({ type: 'message:send', message: wireMsg });
         if (!sent) {
@@ -943,6 +1268,7 @@ export default function App() {
       offlineMode,
       refreshVaultStats,
       sendWs,
+      staticMode,
       users,
       wsConnected,
     ]
@@ -1904,7 +2230,7 @@ export default function App() {
         {activeRoom && activeDisplay ? (
           <>
             {/* Offline Banner (only shown when actually offline) */}
-            {(offlineMode || !wsConnected || !browserOnline) && (
+            {(offlineMode || (!wsConnected && !staticMode) || !browserOnline) && (
               <div className="px-4 py-2 bg-amber-500/15 border-b border-amber-500/25 flex items-center justify-between gap-3 text-xs text-amber-800 dark:text-amber-200 shrink-0">
                 <div className="flex items-center gap-2 min-w-0">
                   <WifiOff className="w-3.5 h-3.5 shrink-0" />

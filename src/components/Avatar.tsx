@@ -40,12 +40,13 @@ export function Avatar({
   className = '',
 }: AvatarProps) {
   const [failed, setFailed] = useState(false);
+  const resolvedSrc = src?.startsWith('/src/assets/') ? `.${src}` : src;
 
   return (
     <div className={`relative inline-flex shrink-0 ${className}`}>
-      {src && !failed ? (
+      {resolvedSrc && !failed ? (
         <img
-          src={src}
+          src={resolvedSrc}
           alt={name}
           referrerPolicy="no-referrer"
           onError={() => setFailed(true)}
