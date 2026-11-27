@@ -38,6 +38,24 @@ interface PairingToken {
   expiresAt: number;
 }
 
+interface AuthCredential {
+  userId: string;
+  email: string;
+  handle: string;
+  saltHex: string;
+  passwordHashHex: string;
+  createdAt: number;
+}
+
+interface AuthSession {
+  token: string;
+  userId: string;
+  email?: string;
+  isGuest?: boolean;
+  createdAt: number;
+  expiresAt: number;
+}
+
 interface PersistedState {
   users: Record<string, UserProfile>;
   rooms: Record<string, ChatRoom>;
@@ -45,6 +63,7 @@ interface PersistedState {
   alertRules: Record<string, Record<string, PresenceAlertRule>>;
   calls: CallRecord[];
   devices: Record<string, LinkedDevice>;
+  credentials?: Record<string, AuthCredential>;
 }
 
 interface ClientSocketMeta {
@@ -675,6 +694,7 @@ function createInitialState(): PersistedState {
     alertRules,
     calls,
     devices: {},
+    credentials: {},
   };
 }
 
@@ -684,6 +704,7 @@ function loadStore(): PersistedState {
       const raw = fs.readFileSync(STORE_PATH, 'utf8');
       const parsed = JSON.parse(raw) as PersistedState;
       if (parsed && parsed.users && parsed.rooms && parsed.messages) {
+        if (!parsed.credentials) parsed.credentials = {};
         // Reset online flags on cold boot; live sockets will set real online presence
         for (const u of Object.values(parsed.users)) {
           u.online = false;
@@ -717,6 +738,142 @@ function saveStore(state: PersistedState): void {
 const store = loadStore();
 const activeSockets = new Map<WebSocket, ClientSocketMeta>();
 const pairingTokens = new Map<string, PairingToken>();
+const authSessions = new Map<string, AuthSession>();
+const authRateLimiter = new Map<string, number[]>();
+
+const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+
+function checkAuthRateLimit(ip: string): boolean {
+  const now = Date.now();
+  const windowMs = 5 * 60 * 1000;
+  const maxAttempts = 25;
+  const list = (authRateLimiter.get(ip) ?? []).filter((ts) => now - ts < windowMs);
+  if (list.length >= maxAttempts) {
+    authRateLimiter.set(ip, list);
+    return false;
+  }
+  list.push(now);
+  authRateLimiter.set(ip, list);
+  return true;
+}
+
+function hashPasswordScrypt(password: string): { saltHex: string; passwordHashHex: string } {
+  const saltHex = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(password, saltHex, 64);
+  return { saltHex, passwordHashHex: derived.toString('hex') };
+}
+
+function verifyPasswordScrypt(password: string, saltHex: string, expectedHex: string): boolean {
+  try {
+    const derived = crypto.scryptSync(password, saltHex, 64);
+    const expected = Buffer.from(expectedHex, 'hex');
+    if (derived.length !== expected.length) return false;
+    return crypto.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
+}
+
+function createAuthSession(userId: string, opts?: { email?: string; isGuest?: boolean }): AuthSession {
+  const token = crypto.randomBytes(32).toString('hex');
+  const now = Date.now();
+  const session: AuthSession = {
+    token,
+    userId,
+    email: opts?.email,
+    isGuest: opts?.isGuest,
+    createdAt: now,
+    expiresAt: now + SESSION_TTL_MS,
+  };
+  authSessions.set(token, session);
+  return session;
+}
+
+function getSessionFromToken(token?: string | null): AuthSession | null {
+  if (!token || typeof token !== 'string') return null;
+  const session = authSessions.get(token);
+  if (!session) return null;
+  if (Date.now() > session.expiresAt) {
+    authSessions.delete(token);
+    return null;
+  }
+  return session;
+}
+
+function extractBearerToken(req: express.Request): string | null {
+  const header = req.headers.authorization;
+  if (!header || !header.startsWith('Bearer ')) return null;
+  return header.slice(7).trim() || null;
+}
+
+function provisionStarterChatsForNewUser(user: UserProfile): void {
+  const now = Date.now();
+  // Add to the 512+ member encrypted security community if present
+  const community = store.rooms['group_rea_core'];
+  if (community) {
+    if (!community.participantIds.includes(user.id)) {
+      community.participantIds.push(user.id);
+    }
+    if (community.members && !community.members.some((m) => m.id === user.id)) {
+      community.members.unshift({
+        id: user.id,
+        name: user.name,
+        handle: user.handle,
+        avatar: user.avatar,
+        role: 'member',
+        online: true,
+        keyVerified: true,
+        joinedAt: now,
+      });
+    }
+  }
+
+  // Create a welcome E2EE direct chat with Ananya so new users can test immediately
+  const ananya = store.users['user_ananya'];
+  if (ananya) {
+    const roomId = `chat_${user.id}_ananya`;
+    const keyMaterial = crypto.randomBytes(32).toString('base64');
+    const welcomeRoom: ChatRoom = {
+      id: roomId,
+      type: 'direct',
+      name: ananya.name,
+      avatar: ananya.avatar,
+      participantIds: [user.id, ananya.id],
+      memberLimit: 2,
+      ephemeralTimerSeconds: null,
+      keyVersion: 1,
+      safetyNumber: serverComputeSafetyNumber(keyMaterial, roomId, 1),
+      keyMaterialBase64: keyMaterial,
+      lastActivityAt: now,
+    };
+    store.rooms[roomId] = welcomeRoom;
+    store.messages[roomId] = [
+      {
+        id: `msg_welcome_${crypto.randomUUID().slice(0, 8)}`,
+        chatId: roomId,
+        senderId: ananya.id,
+        senderName: ananya.name,
+        createdAt: now,
+        ephemeralSeconds: null,
+        expiresAt: null,
+        envelope: serverEncryptSeedPayload(
+          {
+            kind: 'text',
+            text: `Welcome to ChatOn, ${user.name}! Your account (${user.handle}) is active with end-to-end AES-256-GCM encryption. Use the New Chat button to message any other registered user.`,
+          },
+          keyMaterial,
+          1
+        ),
+        receipt: {
+          sentAt: now,
+          deliveredAt: now,
+          deliveredBy: { [user.id]: now },
+          readBy: {},
+        },
+      },
+    ];
+  }
+}
 
 function sendJson(ws: WebSocket, payload: unknown): void {
   if (ws.readyState === WebSocket.OPEN) {
@@ -860,8 +1017,189 @@ async function startServer(): Promise<void> {
     res.json({ ok: true, timestamp: Date.now() });
   });
 
-  // Server-side automatic voice note transcription using Gemini 3.5 Transcribe
+  // Authentication Routes (salted scrypt hashing + Bearer session tokens)
+  app.post('/api/auth/register', (req, res) => {
+    const ip = req.ip || req.socket.remoteAddress || 'unknown';
+    if (!checkAuthRateLimit(ip)) {
+      res.status(429).json({ error: 'Too many authentication attempts. Please wait a few minutes.' });
+      return;
+    }
+
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const rawName = typeof body.name === 'string' ? body.name.trim() : '';
+    const rawUsername = typeof body.username === 'string' ? body.username.trim().replace(/^@+/, '') : '';
+    const rawEmail = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+    const password = typeof body.password === 'string' ? body.password : '';
+    const rawAbout = typeof body.about === 'string' ? body.about.trim() : '';
+
+    if (rawName.length < 2 || rawName.length > 50) {
+      res.status(400).json({ error: 'Full name must be between 2 and 50 characters.' });
+      return;
+    }
+    if (!/^[a-zA-Z0-9._]{3,24}$/.test(rawUsername)) {
+      res.status(400).json({
+        error: 'Username must be 3–24 characters using letters, numbers, dots, or underscores.',
+      });
+      return;
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawEmail) || rawEmail.length > 120) {
+      res.status(400).json({ error: 'Please enter a valid email address.' });
+      return;
+    }
+    if (password.length < 6 || password.length > 128) {
+      res.status(400).json({ error: 'Password must be between 6 and 128 characters.' });
+      return;
+    }
+
+    const handle = `@${rawUsername.toLowerCase()}`;
+    const creds = store.credentials ?? (store.credentials = {});
+
+    for (const c of Object.values(creds)) {
+      if (c.email === rawEmail) {
+        res.status(409).json({ error: 'An account with this email already exists.' });
+        return;
+      }
+      if (c.handle === handle) {
+        res.status(409).json({ error: 'This username is already taken. Try another one.' });
+        return;
+      }
+    }
+    for (const u of Object.values(store.users)) {
+      if (u.handle.toLowerCase() === handle) {
+        res.status(409).json({ error: 'This username is already taken. Try another one.' });
+        return;
+      }
+    }
+
+    const now = Date.now();
+    const userId = `user_${crypto.randomUUID().slice(0, 10)}`;
+    const fpRaw = crypto.randomBytes(8).toString('hex').toUpperCase();
+    const publicKeyFingerprint = `${fpRaw.slice(0, 4)} ${fpRaw.slice(4, 8)} ${fpRaw.slice(8, 12)} ${fpRaw.slice(12, 16)}`;
+
+    const newUser: UserProfile = {
+      id: userId,
+      name: rawName,
+      handle,
+      role: 'Member',
+      avatar: '',
+      about: rawAbout.slice(0, 120) || 'Encrypted messaging on ChatOn.',
+      publicKeyFingerprint,
+      online: true,
+      lastSeenAt: now,
+    };
+
+    const { saltHex, passwordHashHex } = hashPasswordScrypt(password);
+    creds[userId] = {
+      userId,
+      email: rawEmail,
+      handle,
+      saltHex,
+      passwordHashHex,
+      createdAt: now,
+    };
+
+    store.users[userId] = newUser;
+    provisionStarterChatsForNewUser(newUser);
+    saveStore(store);
+
+    broadcastAll({ type: 'user:added', user: newUser });
+
+    const session = createAuthSession(userId, { email: rawEmail, isGuest: false });
+    res.status(201).json({
+      token: session.token,
+      user: newUser,
+      email: rawEmail,
+      isGuest: false,
+    });
+  });
+
+  app.post('/api/auth/login', (req, res) => {
+    const ip = req.ip || req.socket.remoteAddress || 'unknown';
+    if (!checkAuthRateLimit(ip)) {
+      res.status(429).json({ error: 'Too many login attempts. Please wait a few minutes.' });
+      return;
+    }
+
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const rawIdentifier = typeof body.identifier === 'string' ? body.identifier.trim().toLowerCase() : '';
+    const password = typeof body.password === 'string' ? body.password : '';
+
+    if (!rawIdentifier || !password || rawIdentifier.length > 120 || password.length > 128) {
+      res.status(400).json({ error: 'Please enter your email/username and password.' });
+      return;
+    }
+
+    const normalizedHandle = rawIdentifier.startsWith('@') ? rawIdentifier : `@${rawIdentifier}`;
+    const creds = store.credentials ?? {};
+    const matched = Object.values(creds).find(
+      (c) => c.email === rawIdentifier || c.handle === normalizedHandle
+    );
+
+    if (!matched || !verifyPasswordScrypt(password, matched.saltHex, matched.passwordHashHex)) {
+      res.status(401).json({ error: 'Invalid email/username or password.' });
+      return;
+    }
+
+    const user = store.users[matched.userId];
+    if (!user) {
+      res.status(401).json({ error: 'Invalid email/username or password.' });
+      return;
+    }
+
+    const session = createAuthSession(user.id, { email: matched.email, isGuest: false });
+    res.json({
+      token: session.token,
+      user,
+      email: matched.email,
+      isGuest: false,
+    });
+  });
+
+  app.post('/api/auth/guest', (_req, res) => {
+    const guestUser = store.users['user_aarav'] ?? Object.values(store.users)[0];
+    if (!guestUser) {
+      res.status(500).json({ error: 'Demo guest profile unavailable.' });
+      return;
+    }
+    const session = createAuthSession(guestUser.id, { isGuest: true });
+    res.json({
+      token: session.token,
+      user: guestUser,
+      isGuest: true,
+    });
+  });
+
+  app.get('/api/auth/me', (req, res) => {
+    const token = extractBearerToken(req);
+    const session = getSessionFromToken(token);
+    if (!session) {
+      res.status(401).json({ error: 'Not authenticated.' });
+      return;
+    }
+    const user = store.users[session.userId];
+    if (!user) {
+      res.status(401).json({ error: 'Account not found.' });
+      return;
+    }
+    res.json({ user, email: session.email, isGuest: Boolean(session.isGuest) });
+  });
+
+  app.post('/api/auth/logout', (req, res) => {
+    const token = extractBearerToken(req);
+    if (token) {
+      authSessions.delete(token);
+    }
+    res.json({ ok: true });
+  });
+
+  // Server-side optional voice note transcription using Gemini 3.5 Transcribe (authenticated)
   app.post('/api/transcribe', async (req, res) => {
+    const token = extractBearerToken(req);
+    if (!getSessionFromToken(token)) {
+      res.status(401).json({ error: 'Please sign in to transcribe voice notes.' });
+      return;
+    }
+
     try {
       const { audioBase64, mimeType } = req.body as {
         audioBase64?: string;
@@ -932,8 +1270,15 @@ async function startServer(): Promise<void> {
       const type = String(data.type || '');
 
       if (type === 'session:hello') {
-        const requestedUserId = String(data.userId || 'user_aarav');
-        const userId = store.users[requestedUserId] ? requestedUserId : 'user_aarav';
+        const token = typeof data.token === 'string' ? data.token : null;
+        const session = getSessionFromToken(token);
+        if (!session || !store.users[session.userId]) {
+          sendJson(ws, { type: 'auth:error', error: 'Authentication required.' });
+          ws.close(4001, 'Unauthorized');
+          return;
+        }
+
+        const userId = session.userId;
         const deviceId = String(data.deviceId || `dev_${crypto.randomUUID().slice(0, 8)}`);
         const deviceLabel = String(data.deviceLabel || 'Web Browser');
         const platform = String(data.platform || 'Desktop');
@@ -1255,6 +1600,50 @@ async function startServer(): Promise<void> {
         broadcastToUsers(room.participantIds, {
           type: 'room:updated',
           room,
+        });
+        return;
+      }
+
+      if (type === 'chat:create_direct') {
+        const targetUserId = String(data.targetUserId || '');
+        const targetUser = store.users[targetUserId];
+        if (!targetUser || targetUserId === meta.userId) return;
+
+        // Reuse existing direct chat if one already exists between these two users
+        const existing = Object.values(store.rooms).find(
+          (r) =>
+            r.type === 'direct' &&
+            r.participantIds.length === 2 &&
+            r.participantIds.includes(meta.userId) &&
+            r.participantIds.includes(targetUserId)
+        );
+        if (existing) {
+          sendJson(ws, { type: 'room:created', room: existing });
+          return;
+        }
+
+        const now = Date.now();
+        const roomId = `chat_${crypto.randomUUID().slice(0, 10)}`;
+        const keyMaterial = crypto.randomBytes(32).toString('base64');
+        const newDirect: ChatRoom = {
+          id: roomId,
+          type: 'direct',
+          name: targetUser.name,
+          avatar: targetUser.avatar,
+          participantIds: [meta.userId, targetUserId],
+          memberLimit: 2,
+          ephemeralTimerSeconds: null,
+          keyVersion: 1,
+          safetyNumber: serverComputeSafetyNumber(keyMaterial, roomId, 1),
+          keyMaterialBase64: keyMaterial,
+          lastActivityAt: now,
+        };
+        store.rooms[roomId] = newDirect;
+        store.messages[roomId] = [];
+        saveStore(store);
+        broadcastToUsers([meta.userId, targetUserId], {
+          type: 'room:created',
+          room: newDirect,
         });
         return;
       }

@@ -7,6 +7,7 @@ import {
   Info,
   Laptop,
   Lock,
+  LogOut,
   MessageSquare,
   Mic,
   Moon,
@@ -19,6 +20,7 @@ import {
   Sun,
   Timer,
   Trash2,
+  UserPlus,
   Users,
   Video,
   WifiOff,
@@ -48,6 +50,7 @@ import {
   generateRandomKeyMaterial,
 } from './lib/crypto';
 import { buildLocalFallbackState } from './lib/localFallback';
+import { logoutAccount, type AuthSessionClient } from './lib/authClient';
 import {
   cacheAlertRules,
   cacheMessages,
@@ -85,6 +88,8 @@ import { CallsPane } from './components/CallsPane';
 import { CallOverlay } from './components/CallOverlay';
 import { RightDrawer } from './components/RightDrawer';
 import { NewEditableFileModal, NewGroupModal } from './components/NewChatModal';
+import { NewDirectChatModal } from './components/NewDirectChatModal';
+import { AuthScreen } from './components/AuthScreen';
 import { PWAInstallButton } from './components/PWAInstallButton';
 
 function getOrCreateSessionDeviceId(): string {
@@ -93,11 +98,6 @@ function getOrCreateSessionDeviceId(): string {
   const generated = `dev_${Math.random().toString(36).slice(2, 10)}`;
   sessionStorage.setItem('rea_device_id', generated);
   return generated;
-}
-
-function getInitialUserId(): string {
-  const params = new URLSearchParams(window.location.search);
-  return params.get('user') || 'user_aarav';
 }
 
 function getInitialDeviceLabel(): string {
@@ -138,8 +138,9 @@ export default function App() {
 
   const browserOnline = useOnlineStatus();
 
-  // Identity & Device
-  const [currentUserId, setCurrentUserId] = useState<string>(getInitialUserId);
+  // Authenticated Session (Bearer token kept strictly in React memory — never in localStorage)
+  const [authSession, setAuthSession] = useState<AuthSessionClient | null>(null);
+  const currentUserId = authSession?.user.id ?? '';
   const [deviceId] = useState<string>(getOrCreateSessionDeviceId);
   const [deviceLabel] = useState<string>(getInitialDeviceLabel);
   const [showAccountMenu, setShowAccountMenu] = useState(false);
@@ -152,6 +153,7 @@ export default function App() {
   const [activeChatId, setActiveChatId] = useState<string>('chat_ananya');
   const [rightDrawer, setRightDrawer] = useState<RightDrawerView>(null);
   const [showTimerMenu, setShowTimerMenu] = useState(false);
+  const [showNewDirectChatModal, setShowNewDirectChatModal] = useState(false);
   const [showNewGroupModal, setShowNewGroupModal] = useState(false);
   const [showNewFileModal, setShowNewFileModal] = useState(false);
   const [editingFileCtx, setEditingFileCtx] = useState<{
@@ -238,6 +240,7 @@ export default function App() {
   const alertRulesRef = useRef<Record<string, PresenceAlertRule>>({});
   const activeChatIdRef = useRef<string>(activeChatId);
   const currentUserIdRef = useRef<string>(currentUserId);
+  const authSessionRef = useRef<AuthSessionClient | null>(authSession);
   const activeCallRef = useRef<ActiveCallState | null>(null);
   const staticModeRef = useRef<boolean>(staticMode);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
@@ -247,6 +250,7 @@ export default function App() {
   alertRulesRef.current = alertRules;
   activeChatIdRef.current = activeChatId;
   currentUserIdRef.current = currentUserId;
+  authSessionRef.current = authSession;
   activeCallRef.current = activeCall;
   staticModeRef.current = staticMode;
 
@@ -279,20 +283,25 @@ export default function App() {
     []
   );
 
-  // Boot-time hydration from IndexedDB offline vault for zero-latency offline reading
+  // Boot-time hydration from IndexedDB offline vault for the signed-in account only
   useEffect(() => {
+    if (!authSession) return;
     let active = true;
+    const signedInUserId = authSession.user.id;
     async function hydrateFromVault() {
-      const [cachedRooms, cachedMsgs, outbox] = await Promise.all([
+      const [allCachedRooms, cachedMsgs, outbox] = await Promise.all([
         loadCachedRooms(),
         loadCachedMessages(),
         loadOutboxMessages(),
       ]);
       if (!active) return;
+      const cachedRooms = allCachedRooms.filter((r) =>
+        r.participantIds.includes(signedInUserId)
+      );
       if (cachedRooms.length > 0) {
         setRooms((prev) => (prev.length === 0 ? cachedRooms : prev));
         const roomMap = new Map(cachedRooms.map((r) => [r.id, r]));
-        const combined = [...cachedMsgs, ...outbox];
+        const combined = [...cachedMsgs, ...outbox].filter((m) => roomMap.has(m.chatId));
         const grouped: Record<string, EncryptedMessage[]> = {};
         for (const m of combined) {
           const r = roomMap.get(m.chatId);
@@ -313,7 +322,7 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, [decryptMessageForRoom, refreshVaultStats]);
+  }, [authSession, decryptMessageForRoom, refreshVaultStats]);
 
   const pushNotification = useCallback((entry: Omit<NotificationEntry, 'id' | 'read'>) => {
     const full: NotificationEntry = {
@@ -399,6 +408,50 @@ export default function App() {
           );
           cacheMessages(next).catch(() => {});
           return { ...prev, [chatId]: next };
+        });
+        return true;
+      }
+
+      if (type === 'chat:create_direct') {
+        const targetUserId = String(data.targetUserId || '');
+        const me = currentUserIdRef.current;
+        if (!targetUserId || targetUserId === me || !usersRef.current[targetUserId]) {
+          return true;
+        }
+        const existing = roomsRef.current.find(
+          (r) =>
+            r.type === 'direct' &&
+            r.participantIds.includes(me) &&
+            r.participantIds.includes(targetUserId)
+        );
+        if (existing) {
+          setActiveChatId(existing.id);
+          setActiveTab('chats');
+          setMobileView('chat');
+          return true;
+        }
+        const targetUser = usersRef.current[targetUserId];
+        const roomId = `chat_${Date.now()}`;
+        const keyMat = generateRandomKeyMaterial();
+        computeSafetyNumber(keyMat, roomId, 1).then((sn) => {
+          const newRoom: ChatRoom = {
+            id: roomId,
+            type: 'direct',
+            name: targetUser?.name || 'Encrypted Chat',
+            avatar: targetUser?.avatar || '',
+            participantIds: [me, targetUserId],
+            memberLimit: 2,
+            ephemeralTimerSeconds: null,
+            keyVersion: 1,
+            safetyNumber: sn,
+            keyMaterialBase64: keyMat,
+            lastActivityAt: Date.now(),
+          };
+          setRooms((prev) => [newRoom, ...prev]);
+          setActiveChatId(roomId);
+          setActiveTab('chats');
+          setMobileView('chat');
+          cacheRooms([newRoom]).catch(() => {});
         });
         return true;
       }
@@ -576,9 +629,55 @@ export default function App() {
     setCallMediaError(null);
   }, []);
 
-  // WebSocket lifecycle with auto-reconnect
+  // Auth handlers
+  const handleAuthenticated = useCallback((session: AuthSessionClient) => {
+    setAuthSession(session);
+    setUsers({ [session.user.id]: session.user });
+    setRooms([]);
+    setMessagesByChat({});
+    setAlertRules({});
+    setNotifications([]);
+    setDevices([]);
+    setCalls([]);
+    setActiveTab('chats');
+    setMobileView('list');
+    setShowAccountMenu(false);
+    setRightDrawer(null);
+  }, []);
+
+  const handleSignOut = useCallback(() => {
+    const session = authSessionRef.current;
+    if (session) {
+      logoutAccount(session.token, session.localOnly).catch(() => {});
+    }
+    cleanupWebRtc();
+    if (wsRef.current) {
+      wsRef.current.close();
+      wsRef.current = null;
+    }
+    setAuthSession(null);
+    setWsConnected(false);
+    setStaticMode(false);
+    setOfflineMode(false);
+    setUsers({});
+    setRooms([]);
+    setMessagesByChat({});
+    setAlertRules({});
+    setNotifications([]);
+    setDevices([]);
+    setCalls([]);
+    setActiveCall(null);
+    setRightDrawer(null);
+    setShowAccountMenu(false);
+    setShowNewDirectChatModal(false);
+    setShowNewGroupModal(false);
+    setShowNewFileModal(false);
+    setEditingFileCtx(null);
+  }, [cleanupWebRtc]);
+
+  // WebSocket lifecycle with authenticated token handshake & auto-reconnect
   useEffect(() => {
-    if (offlineMode) {
+    if (!authSession || offlineMode) {
       if (wsRef.current) {
         wsRef.current.close();
         wsRef.current = null;
@@ -594,25 +693,71 @@ export default function App() {
     const activateLocalStandalone = async () => {
       if (closedByCleanup) return;
       setStaticMode(true);
-      if (Object.keys(usersRef.current).length === 0 || roomsRef.current.length === 0) {
+      if (roomsRef.current.length === 0) {
         const fallback = await buildLocalFallbackState(
-          currentUserIdRef.current,
+          authSession.user.id,
           deviceId,
           deviceLabel
         );
         if (closedByCleanup) return;
-        setUsers((prev) => (Object.keys(prev).length === 0 ? fallback.users : prev));
-        setRooms((prev) => (prev.length === 0 ? fallback.rooms : prev));
+        const mergedUsers: Record<string, UserProfile> = {
+          ...fallback.users,
+          [authSession.user.id]: authSession.user,
+        };
+        const adaptedRooms = fallback.rooms.map((r) => {
+          if (r.participantIds.includes(authSession.user.id)) return r;
+          if (r.type === 'group') {
+            return {
+              ...r,
+              participantIds: [...r.participantIds, authSession.user.id],
+              members: [
+                {
+                  id: authSession.user.id,
+                  name: authSession.user.name,
+                  handle: authSession.user.handle,
+                  avatar: authSession.user.avatar,
+                  role: 'member' as const,
+                  online: true,
+                  keyVerified: true,
+                  joinedAt: Date.now(),
+                },
+                ...(r.members ?? []),
+              ],
+            };
+          }
+          if (r.participantIds.includes('user_aarav')) {
+            return {
+              ...r,
+              participantIds: r.participantIds.map((id) =>
+                id === 'user_aarav' ? authSession.user.id : id
+              ),
+            };
+          }
+          return r;
+        });
+
+        setUsers(mergedUsers);
+        setRooms(adaptedRooms);
         setMessagesByChat((prev) => (Object.keys(prev).length === 0 ? fallback.messages : prev));
         setAlertRules((prev) => (Object.keys(prev).length === 0 ? fallback.alertRules : prev));
         setDevices((prev) => (prev.length === 0 ? fallback.devices : prev));
         setCalls((prev) => (prev.length === 0 ? fallback.calls : prev));
-        await cacheRooms(fallback.rooms);
+        if (adaptedRooms.length > 0 && !adaptedRooms.some((r) => r.id === activeChatIdRef.current)) {
+          setActiveChatId(adaptedRooms[0].id);
+        }
+        await cacheRooms(adaptedRooms);
         const flat = Object.values(fallback.messages).flat();
         await cacheMessages(flat);
         refreshVaultStats();
       }
     };
+
+    if (authSession.localOnly) {
+      activateLocalStandalone();
+      return () => {
+        closedByCleanup = true;
+      };
+    }
 
     const connect = () => {
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -632,7 +777,7 @@ export default function App() {
         ws.send(
           JSON.stringify({
             type: 'session:hello',
-            userId: currentUserIdRef.current,
+            token: authSession.token,
             deviceId,
             deviceLabel,
             platform: navigator.platform || 'Web',
@@ -651,6 +796,20 @@ export default function App() {
 
         const type = String(data.type || '');
 
+        if (type === 'auth:error') {
+          setAuthSession(null);
+          setWsConnected(false);
+          return;
+        }
+
+        if (type === 'user:added') {
+          const addedUser = data.user as UserProfile | undefined;
+          if (addedUser?.id) {
+            setUsers((prev) => ({ ...prev, [addedUser.id]: addedUser }));
+          }
+          return;
+        }
+
         if (type === 'state:init') {
           const nextUsers = (data.users as Record<string, UserProfile>) ?? {};
           const nextRooms = (data.rooms as ChatRoom[]) ?? [];
@@ -664,10 +823,6 @@ export default function App() {
           setAlertRules(nextRules);
           setCalls(nextCalls);
           setDevices(nextDevices);
-
-          if (data.userId && String(data.userId) !== currentUserIdRef.current) {
-            setCurrentUserId(String(data.userId));
-          }
 
           if (nextRooms.length > 0 && !nextRooms.some((r) => r.id === activeChatIdRef.current)) {
             setActiveChatId(nextRooms[0].id);
@@ -1044,9 +1199,13 @@ export default function App() {
         }
       };
 
-      ws.onclose = () => {
+      ws.onclose = (ev) => {
         setWsConnected(false);
         if (closedByCleanup) return;
+        if (ev.code === 4001) {
+          setAuthSession(null);
+          return;
+        }
         if (!openedOnce) {
           // No WebSocket backend available (e.g. GitHub Pages static deploy) -> use browser-local encrypted mode
           activateLocalStandalone();
@@ -1067,8 +1226,8 @@ export default function App() {
       }
     };
   }, [
+    authSession,
     cleanupWebRtc,
-    currentUserId,
     decryptMessageForRoom,
     deviceId,
     deviceLabel,
@@ -1314,9 +1473,13 @@ export default function App() {
 
       try {
         const base64 = audioDataUrl.includes(',') ? audioDataUrl.split(',')[1] : audioDataUrl;
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (authSessionRef.current?.token) {
+          headers.Authorization = `Bearer ${authSessionRef.current.token}`;
+        }
         const res = await fetch('/api/transcribe', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers,
           body: JSON.stringify({ audioBase64: base64, mimeType }),
         });
         const data = (await res.json()) as { transcript?: string; error?: string };
@@ -1736,7 +1899,7 @@ export default function App() {
     return count;
   }, [currentUserId, messagesByChat]);
 
-  const currentUser = users[currentUserId];
+  const currentUser = users[currentUserId] ?? authSession?.user;
   const activeDisplay = activeRoom ? getRoomDisplay(activeRoom) : null;
 
   const openChatForContact = (contactId: string) => {
@@ -1747,8 +1910,20 @@ export default function App() {
       setActiveChatId(room.id);
       setActiveTab('chats');
       setMobileView('chat');
+    } else {
+      sendWs({ type: 'chat:create_direct', targetUserId: contactId });
     }
   };
+
+  if (!authSession) {
+    return (
+      <AuthScreen
+        darkMode={darkMode}
+        onToggleDarkMode={() => setDarkMode((d) => !d)}
+        onAuthenticated={handleAuthenticated}
+      />
+    );
+  }
 
   return (
     <div className="h-[100dvh] w-screen flex flex-col md:flex-row bg-[#F6F8FA] dark:bg-[#0B1117] text-slate-900 dark:text-slate-100 overflow-hidden">
@@ -1926,60 +2101,72 @@ export default function App() {
             {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
           </button>
 
-          {/* Current User Profile / Identity Switcher */}
+          {/* Current Signed-In Account Menu */}
           <div className="relative">
             <button
               type="button"
               onClick={() => setShowAccountMenu((v) => !v)}
-              title={`Signed in as ${currentUser?.name ?? 'User'} — Switch profile`}
+              title={`Signed in as ${currentUser?.name ?? 'User'}`}
               className="rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 cursor-pointer"
             >
               <Avatar
                 src={currentUser?.avatar}
                 name={currentUser?.name ?? 'You'}
                 size="sm"
-                online={wsConnected && !offlineMode}
+                online={(wsConnected || staticMode) && !offlineMode}
                 showPresence
               />
             </button>
 
             {showAccountMenu && (
-              <div className="absolute left-14 bottom-0 z-40 w-64 rounded-xl bg-white dark:bg-[#141D27] border border-slate-200 dark:border-slate-800 shadow-2xl p-3 space-y-2.5">
-                <div className="pb-2 border-b border-slate-200 dark:border-slate-800">
-                  <p className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-                    Active Identity
-                  </p>
-                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                    Switch profile to test live E2EE messaging, read receipts, or online alerts.
-                  </p>
+              <div className="absolute left-14 bottom-0 z-40 w-64 rounded-xl bg-white dark:bg-[#141D27] border border-slate-200 dark:border-slate-800 shadow-2xl p-3.5 space-y-3">
+                <div className="flex items-center gap-2.5 pb-2.5 border-b border-slate-200 dark:border-slate-800">
+                  <Avatar
+                    src={currentUser?.avatar}
+                    name={currentUser?.name ?? 'You'}
+                    size="sm"
+                    online={(wsConnected || staticMode) && !offlineMode}
+                    showPresence
+                  />
+                  <div className="min-w-0 flex-1">
+                    <p className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                      {currentUser?.name ?? 'ChatOn User'}
+                    </p>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                      {currentUser?.handle ?? ''}
+                    </p>
+                    {authSession.email && (
+                      <p className="text-[10px] text-slate-400 dark:text-slate-500 truncate">
+                        {authSession.email}
+                      </p>
+                    )}
+                    {authSession.isGuest && (
+                      <p className="text-[10px] font-medium text-emerald-600 dark:text-emerald-400">
+                        Demo Guest Session
+                      </p>
+                    )}
+                  </div>
                 </div>
 
-                <div className="space-y-1">
-                  {Object.values(users).map((u) => {
-                    const selected = u.id === currentUserId;
-                    return (
-                      <button
-                        key={u.id}
-                        type="button"
-                        onClick={() => {
-                          setCurrentUserId(u.id);
-                          setShowAccountMenu(false);
-                        }}
-                        className={`w-full flex items-center gap-2.5 p-2 rounded-lg text-left transition-colors cursor-pointer ${
-                          selected
-                            ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
-                            : 'hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200'
-                        }`}
-                      >
-                        <Avatar src={u.avatar} name={u.name} size="xs" online={u.online} showPresence />
-                        <div className="min-w-0 flex-1">
-                          <p className="text-xs font-medium truncate">{u.name}</p>
-                          <p className="text-[11px] opacity-70 truncate">{u.handle}</p>
-                        </div>
-                      </button>
-                    );
-                  })}
-                </div>
+                {currentUser?.publicKeyFingerprint && (
+                  <div className="rounded-lg bg-slate-100 dark:bg-[#18222E] px-2.5 py-2 space-y-0.5">
+                    <p className="text-[10px] font-medium text-slate-500 dark:text-slate-400">
+                      E2EE Key Fingerprint
+                    </p>
+                    <p className="text-[11px] font-mono text-slate-800 dark:text-slate-200 tracking-wide">
+                      {currentUser.publicKeyFingerprint}
+                    </p>
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  onClick={handleSignOut}
+                  className="w-full min-h-[38px] flex items-center justify-center gap-2 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 text-rose-600 dark:text-rose-400 text-xs font-semibold transition-colors cursor-pointer"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  <span>Sign Out</span>
+                </button>
               </div>
             )}
           </div>
@@ -2067,6 +2254,15 @@ export default function App() {
                   <div className="hidden md:block">
                     <PWAInstallButton label="Install" />
                   </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowNewDirectChatModal(true)}
+                    title="Start New Encrypted Chat"
+                    aria-label="Start New Encrypted Chat"
+                    className="inline-flex items-center justify-center w-8 h-8 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white transition-colors cursor-pointer shrink-0"
+                  >
+                    <UserPlus className="w-3.5 h-3.5" />
+                  </button>
                   <button
                     type="button"
                     onClick={() => setShowNewGroupModal(true)}
@@ -2872,74 +3068,68 @@ export default function App() {
         </nav>
       )}
 
-      {/* Mobile Profile & Identity Bottom Sheet */}
+      {/* Mobile Account & Security Bottom Sheet */}
       {showAccountMenu && (
         <div
           className="md:hidden fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-xs flex items-end"
           onClick={() => setShowAccountMenu(false)}
         >
           <div
-            className="w-full rounded-t-3xl bg-white dark:bg-[#141D27] border-t border-slate-200 dark:border-slate-800 p-4 pb-[max(1.25rem,env(safe-area-inset-bottom))] space-y-3 shadow-2xl"
+            className="w-full rounded-t-3xl bg-white dark:bg-[#141D27] border-t border-slate-200 dark:border-slate-800 p-4 pb-[max(1.25rem,env(safe-area-inset-bottom))] space-y-3.5 shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex justify-center pb-1">
               <div className="w-10 h-1 rounded-full bg-slate-300 dark:bg-slate-700" />
             </div>
 
-            <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-200 dark:border-slate-800">
-              <div>
-                <p className="text-sm font-display font-semibold text-slate-900 dark:text-slate-100">
-                  Active Profile
-                </p>
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Switch identity or toggle offline cache mode
-                </p>
+            <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-slate-200 dark:border-slate-800">
+              <div className="flex items-center gap-3 min-w-0">
+                <Avatar
+                  src={currentUser?.avatar}
+                  name={currentUser?.name ?? 'You'}
+                  size="sm"
+                  online={(wsConnected || staticMode) && !offlineMode}
+                  showPresence
+                />
+                <div className="min-w-0">
+                  <p className="text-sm font-display font-semibold text-slate-900 dark:text-slate-100 truncate">
+                    {currentUser?.name ?? 'ChatOn User'}
+                  </p>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                    {currentUser?.handle}
+                    {authSession.email ? ` · ${authSession.email}` : authSession.isGuest ? ' · Demo Guest' : ''}
+                  </p>
+                </div>
               </div>
               <button
                 type="button"
                 onClick={() => setShowAccountMenu(false)}
                 aria-label="Close profile sheet"
-                className="min-h-[40px] min-w-[40px] rounded-xl flex items-center justify-center text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                className="min-h-[40px] min-w-[40px] rounded-xl flex items-center justify-center text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer shrink-0"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <div className="space-y-1.5">
-              {Object.values(users).map((u) => {
-                const selected = u.id === currentUserId;
-                return (
-                  <button
-                    key={u.id}
-                    type="button"
-                    onClick={() => {
-                      setCurrentUserId(u.id);
-                      setShowAccountMenu(false);
-                    }}
-                    className={`w-full min-h-[52px] flex items-center gap-3 px-3 py-2 rounded-xl text-left transition-colors cursor-pointer ${
-                      selected
-                        ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
-                        : 'hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200'
-                    }`}
-                  >
-                    <Avatar src={u.avatar} name={u.name} size="sm" online={u.online} showPresence />
-                    <div className="min-w-0 flex-1">
-                      <p className="text-sm font-medium truncate">{u.name}</p>
-                      <p className="text-xs opacity-70 truncate">{u.handle}</p>
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
+            {currentUser?.publicKeyFingerprint && (
+              <div className="rounded-xl bg-slate-100 dark:bg-[#18222E] px-3.5 py-2.5 space-y-0.5">
+                <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                  E2EE Key Fingerprint
+                </p>
+                <p className="text-xs font-mono text-slate-800 dark:text-slate-200 tracking-wide">
+                  {currentUser.publicKeyFingerprint}
+                </p>
+              </div>
+            )}
 
-            <div className="pt-2 border-t border-slate-200 dark:border-slate-800">
+            <div className="space-y-2">
               <button
                 type="button"
                 onClick={() => {
                   setOfflineMode((v) => !v);
                   setShowAccountMenu(false);
                 }}
-                className={`w-full min-h-[44px] flex items-center justify-between px-3 py-2 rounded-xl text-xs font-medium cursor-pointer ${
+                className={`w-full min-h-[44px] flex items-center justify-between px-3.5 py-2.5 rounded-xl text-xs font-medium cursor-pointer ${
                   offlineMode
                     ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
                     : 'bg-slate-100 dark:bg-slate-800/80 text-slate-700 dark:text-slate-200'
@@ -2950,6 +3140,15 @@ export default function App() {
                   <span>{offlineMode ? 'Offline Cache Mode: ON' : 'Simulate Offline Cache Mode'}</span>
                 </span>
                 <span className="font-mono text-[11px]">{offlineMode ? 'Reconnect' : 'Enable'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleSignOut}
+                className="w-full min-h-[44px] flex items-center justify-center gap-2 px-3.5 py-2.5 rounded-xl bg-rose-500/10 hover:bg-rose-500/20 text-rose-600 dark:text-rose-400 text-xs font-semibold transition-colors cursor-pointer"
+              >
+                <LogOut className="w-4 h-4" />
+                <span>Sign Out</span>
               </button>
             </div>
           </div>
@@ -3008,6 +3207,17 @@ export default function App() {
       )}
 
       {/* Modals & Call Overlay */}
+      {showNewDirectChatModal && (
+        <NewDirectChatModal
+          currentUserId={currentUserId}
+          users={users}
+          onClose={() => setShowNewDirectChatModal(false)}
+          onStartDirectChat={(targetUserId) =>
+            sendWs({ type: 'chat:create_direct', targetUserId })
+          }
+        />
+      )}
+
       {showNewGroupModal && (
         <NewGroupModal
           currentUserId={currentUserId}
