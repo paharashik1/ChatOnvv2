@@ -1,0 +1,6 @@
+{
+  "name": "Rea — Private Encrypted Messenger",
+  "description": "End-to-end encrypted messaging with disappearing messages, burn-after-listening voice notes with automatic transcription, customizable online presence alerts, editable shared files, 1,000-member groups, offline caching, multi-device sync, and audio/video calls.",
+  "requestFramePermissions": ["microphone", "camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
